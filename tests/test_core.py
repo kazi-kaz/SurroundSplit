@@ -25,6 +25,7 @@ class FakeEngine(ss.Engine):
         self.names = [f"spk{k}" for k in range(len(layouts))]
         self.layouts = layouts
         self.auto, self.auto_upmix = ss.AutoUpmix(48000), False
+        self.master = self._master_now = 1.0
         self.sos = self.zi = None
         if crossover:
             self._design_crossover()
@@ -216,3 +217,28 @@ def test_auto_sync(gains, echo, silent):
     expected = [round((max(hidden) - h) * 1000) for h in hidden]
     for k in range(3):
         assert abs(res[k]["delay_ms"] - expected[k]) <= 3
+
+
+# ---------------------------------------------------------------- source volume (Windows slider)
+def test_master_volume_scales_every_speaker_without_clicks():
+    eng = FakeEngine([{"angles": [-30]}, {"angles": [30]}, {"angles": [180]}])
+    full = np.concatenate(feed(eng, 0, 1000) + feed(eng, 1, 1000))
+    eng.master = 0.5
+    half = np.concatenate(feed(eng, 0, 1000) + feed(eng, 1, 1000))
+    assert np.allclose(half, full * 0.5, atol=1e-3)
+    eng.master = 0.0                                     # muted
+    assert np.concatenate(feed(eng, 0, 1000)).max() < 1e-6
+    # the change is ramped across one block, not a jump
+    eng.master = 1.0
+    for c in eng.channels:
+        c.buf = c.buf[:0]
+    eng._capture_cb(np.ones((480, 8), np.float32).tobytes(), 480, None, 0)
+    ramp = eng.channels[0].buf[:, 0]
+    assert ramp[0] < 0.01 and np.all(np.diff(ramp) >= -1e-6)
+
+
+def test_source_volume_handles_missing_device():
+    # On Windows this runs the real Core Audio lookup; elsewhere pycaw is missing.
+    sv = ss.SourceVolume("No Such Device (nowhere) [Loopback]")
+    assert sv.name == "No Such Device (nowhere)"
+    assert sv.read() is None

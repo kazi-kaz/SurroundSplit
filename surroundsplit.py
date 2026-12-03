@@ -601,6 +601,8 @@ class Engine:
         self.calibrating = False
         self.auto = AutoUpmix(self.in_rate)
         self.auto_upmix = True
+        self.master = 1.0          # follows the source device's Windows volume / mute
+        self._master_now = 1.0
         self.sos = None
         self.zi = None
         self._design_crossover()
@@ -673,6 +675,10 @@ class Engine:
                 for k in subs:
                     for c in cols[k]:
                         feeds[:, c] += bass / np.sqrt(len(cols[k]))
+            g0, g1 = self._master_now, self.master
+            if g0 != g1 or g1 != 1.0:              # ramp over the block: no clicks
+                feeds *= np.linspace(g0, g1, len(feeds), dtype=np.float32)[:, None]
+                self._master_now = g1
             for k, ch in enumerate(self.channels):
                 if ch is not None:
                     ch.push(feeds[:, cols[k]])
@@ -856,6 +862,51 @@ def open_robust(pa, dev, is_input, make_cb, block_ms, start=False):
     raise OSError(f"Couldn't open '{dev['name']}' ({errors[0] if errors else 'no attempts'}).")
 
 
+class SourceVolume:
+    """Reads a playback device's Windows volume slider and mute (e.g. CABLE Input), so the
+    volume keys keep working: WASAPI loopback captures audio *before* that volume is applied.
+    Needs pycaw; without it (or for a device it can't find) read() returns None."""
+
+    def __init__(self, device_name):
+        self.name = device_name.replace(" [Loopback]", "")
+        self.vol = None
+        try:
+            import comtypes
+            from ctypes import cast, POINTER
+            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume, IMMDeviceEnumerator
+            from pycaw.constants import CLSID_MMDeviceEnumerator
+            try:
+                comtypes.CoInitialize()
+            except OSError:
+                pass                                  # already initialised on this thread
+            enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator,
+                                             comtypes.CLSCTX_INPROC_SERVER)
+            coll = enum.EnumAudioEndpoints(0, 1)      # eRender, DEVICE_STATE_ACTIVE
+            for i in range(coll.GetCount()):
+                imm = coll.Item(i)
+                if AudioUtilities.CreateDevice(imm).FriendlyName == self.name:
+                    iface = imm.Activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None)
+                    self.vol = cast(iface, POINTER(IAudioEndpointVolume))
+                    break
+            log.info("source volume control for '%s': %s", self.name,
+                     "found" if self.vol else "not found")
+        except Exception as e:
+            log.warning("can't follow the source volume (%s): %s", self.name, e)
+
+    def read(self):
+        """(gain, slider 0-100, muted) or None."""
+        if self.vol is None:
+            return None
+        try:
+            muted = bool(self.vol.GetMute())
+            db = float(self.vol.GetMasterVolumeLevel())
+            pct = round(float(self.vol.GetMasterVolumeLevelScalar()) * 100)
+            gain = 0.0 if muted else float(10 ** (db / 20.0))
+            return gain, pct, muted
+        except Exception:
+            return None
+
+
 def list_devices(pa):
     wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
     sources, outputs, mics = [], [], []
@@ -1034,6 +1085,11 @@ class App:
         self.mic_box.grid(row=2, column=1, sticky="w")
         self.match_vol_var = tk.BooleanVar(value=self.cfg.get("match_volumes", False))
         ttk.Checkbutton(top, text="Also match volumes", variable=self.match_vol_var).grid(row=3, column=1, sticky="w")
+        self.follow_var = tk.BooleanVar(value=self.cfg.get("follow_volume", True))
+        ttk.Checkbutton(top, text="Windows volume of the source controls all speakers (volume keys, mute)",
+                        variable=self.follow_var).grid(row=4, column=1, sticky="w")
+        self.src_volume = None
+        self.vol_text = ""
 
         left = ttk.Frame(root)
         left.grid(row=1, column=0, sticky="n", **pad)
@@ -1266,6 +1322,7 @@ class App:
             "auto_upmix": bool(self.auto_var.get()),
             "mic": self.mic_var.get(),
             "match_volumes": bool(self.match_vol_var.get()),
+            "follow_volume": bool(self.follow_var.get()),
             "speakers": [{"device": sp["dev_var"].get(),
                           "angle": round(sp["angle"], 1),
                           "pair": bool(sp["pair_var"].get()),
@@ -1405,6 +1462,8 @@ class App:
         for k in range(len(self.spk)):
             self._apply(k)
         self._set_auto()
+        self.src_volume = SourceVolume(src["name"]) if src.get("isLoopbackDevice") else None
+        self._poll_volume()
         layout = CHANNEL_LAYOUTS.get(self.engine.in_ch, f"{self.engine.in_ch} ch")
         self.info_var.set(f"Running - source {layout} @ {self.engine.in_rate} Hz")
         log.info("started: source %s; %s", layout, {
@@ -1514,6 +1573,21 @@ class App:
                        "volumes above and run auto-sync again for an exact match."
         messagebox.showinfo("Auto-sync done", msg + "\n\nPress 'Sync clicks' to double-check by ear.")
 
+    def _poll_volume(self):
+        """Every 100 ms: copy the source device's Windows volume/mute into the mix."""
+        eng = self.engine
+        if not eng:
+            return
+        r = self.src_volume.read() if (self.src_volume and self.follow_var.get()) else None
+        if r is None:
+            eng.master = 1.0
+            self.vol_text = ""
+        else:
+            gain, pct, muted = r
+            eng.master = gain
+            self.vol_text = "  - muted" if muted else f"  - volume {pct}%"
+        self.root.after(100, self._poll_volume)
+
     def _tick(self):
         if self.engine:
             eng = self.engine
@@ -1524,7 +1598,7 @@ class App:
             if not self.cal_thread:
                 layout = CHANNEL_LAYOUTS.get(eng.in_ch, f"{eng.in_ch} ch")
                 extra = "  - stereo content, rear upmixed" if eng.upmixing() else ""
-                self.info_var.set(f"Running - source {layout} @ {eng.in_rate} Hz{extra}")
+                self.info_var.set(f"Running - source {layout} @ {eng.in_rate} Hz{self.vol_text}{extra}")
             for k, ch in enumerate(eng.channels):
                 if k >= len(self.spk):
                     break

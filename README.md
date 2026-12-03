@@ -95,7 +95,9 @@ speakers from drifting apart; it should settle near ±0.01 %. `dropouts` should 
   If `dropouts` climbs or audio crackles, add a second USB Bluetooth adapter, or move the
   PC closer to the speakers.
 - **Netflix app / Edge DRM** output silence to virtual devices; use Chrome or Firefox.
-- Volume keys control the CABLE device, so they still work as a master volume.
+- **Volume keys / mute** work as a master volume for every speaker: the app follows the
+  Windows volume of the source device (CABLE Input). Untick "Windows volume of the source
+  controls all speakers" if you'd rather it ignored the volume keys.
 - To go back to normal: set your speaker or headphones as the default again in Sound settings.
 
 ## Troubleshooting
