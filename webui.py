@@ -258,18 +258,19 @@ function drawMeters(LV) {
     if (a === null && lvl > 0.02)                    // LFE: a bar under the listener
       h += `<rect x="${C - 20}" y="${C + 22}" width="${40 * lvl}" height="4" rx="2" fill="#adb5bd" opacity=".8"/>`;
   });
-  let vx = 0, vy = 0, tot = 0;
+  let vx = 0, vy = 0, tot = 0, loudest = 0;
   (LV.spk || []).forEach((e, k) => {
     if (!e || !S || !S.speakers[k]) return;
     const color = S.speakers[k].color;
     e.angles.forEach((a, j) => {
       const d = e.disp[j], p = e.lin[j] * e.lin[j];
+      loudest = Math.max(loudest, d);
       if (d > 0.02) { const [x, y] = xy(a);
         h += `<circle cx="${x}" cy="${y}" r="${19 + 16 * d}" fill="${color}" opacity="${0.12 + 0.4 * d}"/>`; }
       vx += p * Math.sin(a * Math.PI / 180); vy += p * Math.cos(a * Math.PI / 180); tot += p;
     });
   });
-  if (tot > 1e-7) {
+  if (tot > 0 && loudest > 0.05) {          // only when a speaker is visibly glowing
     const mag = Math.min(1, Math.hypot(vx, vy) / tot), ang = Math.atan2(vx, vy) * 180 / Math.PI;
     const [x, y] = xy(ang, R * 0.8 * mag);
     h += `<line x1="${C}" y1="${C}" x2="${x}" y2="${y}" stroke="#ffffff" stroke-opacity=".35" stroke-width="2"/>

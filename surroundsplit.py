@@ -1213,6 +1213,7 @@ class SpeakerMap(tk.Canvas):
             self.create_oval(x - r, y - r, x + r, y + r, outline="", tags="meter",
                              fill=self._tint("#868e96", 0.25 + 0.5 * lvl))
         vx = vy = total = 0.0
+        loudest = 0.0
         for k, entry in enumerate(lv["spk"]):
             if not entry:
                 continue
@@ -1223,11 +1224,12 @@ class SpeakerMap(tk.Canvas):
                     r = self.DOT + 3 + 15 * d
                     self.create_oval(x - r, y - r, x + r, y + r, outline="", tags="meter",
                                      fill=self._tint(color, 0.15 + 0.45 * d))
+                loudest = max(loudest, d)
                 p = lin * lin
                 vx += p * np.sin(np.radians(a))
                 vy += p * np.cos(np.radians(a))
                 total += p
-        if total > 1e-7:
+        if total > 0 and loudest > 0.05:          # only when a speaker is visibly glowing
             mag = min(1.0, np.hypot(vx, vy) / total)
             ang = np.degrees(np.arctan2(vx, vy))
             x, y = self._xy(ang, R * 0.8 * mag)
