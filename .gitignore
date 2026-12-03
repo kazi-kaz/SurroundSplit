@@ -1,0 +1,10 @@
+# per-user settings and logs written next to the app
+surroundsplit.json
+surroundsplit.log*
+# Python / build output
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.pytest_cache/
