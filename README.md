@@ -80,6 +80,22 @@ dropdown.
 The grey line under each speaker shows its buffer. `speed` is the tiny correction that keeps
 speakers from drifting apart; it should settle near ±0.01 %. `dropouts` should stay at 0.
 
+## Phone remote
+
+Tune the sound from where you sit: click **Phone remote** in the app and scan the QR code
+with your phone's camera (the phone must be on the same Wi-Fi). The page has, for every
+speaker, volume, delay with ±1/±5 ms fine-tune buttons, **Test**, **Mute** and **Solo**, plus
+the stereo-pair and subwoofer toggles. There's also a room map you can drag with your finger,
+Start/Stop, sync clicks, auto-sync (using the PC's mic), the Windows volume and mute, and the
+stereo/upmix settings.
+
+- The first time, Windows asks whether to allow SurroundSplit on the network: allow it on
+  **Private** networks, or the phone can't connect.
+- The link contains a random key, so other devices on your Wi-Fi can't control it without
+  the QR code. The key and port (8642) are kept in `surroundsplit.json`; set
+  `"remote_enabled": false` there to turn the remote off.
+- Mute and solo are for tuning, so they reset when the app restarts.
+
 ## Tips / known limits
 
 - **Stereo content on a 7.1 setup** (YouTube, Spotify, most videos) has nothing in the surround

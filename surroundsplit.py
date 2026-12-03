@@ -9,16 +9,23 @@ uses an adaptive resampler so the speakers don't drift apart over a long movie.
 Requires: Windows 10/11, Python 3.9+, `pip install pyaudiowpatch numpy`
 """
 
+import hmac
 import json
 import logging
 import os
+import queue
+import secrets
+import socket
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 import numpy as np
+
+import webui
 
 try:
     from scipy.signal import butter, sosfilt
@@ -39,6 +46,7 @@ LOG_PATH = os.path.join(APP_DIR, "surroundsplit.log")
 log = logging.getLogger("surroundsplit")
 STALL_SECONDS = 2.0       # a speaker that hasn't asked for audio this long gets restarted
 RESTART_EVERY = 5.0
+REMOTE_PORT = 8642        # phone remote: http://<this PC>:8642
 VOL_MATCH_MIN = 40        # auto volume match never sets a speaker below / above these
 VOL_MATCH_MAX = 150
 
@@ -898,6 +906,20 @@ class SourceVolume:
             self.error = repr(e)
             log.warning("can't follow the source volume (%s): %s", self.name, e)
 
+    def set_pct(self, pct):
+        if self.vol is not None:
+            try:
+                self.vol.SetMasterVolumeLevelScalar(min(max(float(pct), 0.0), 100.0) / 100.0, None)
+            except Exception as e:
+                log.warning("set volume failed: %s", e)
+
+    def set_mute(self, on):
+        if self.vol is not None:
+            try:
+                self.vol.SetMute(1 if on else 0, None)
+            except Exception as e:
+                log.warning("set mute failed: %s", e)
+
     def read(self):
         """(gain, slider 0-100, muted) or None."""
         if self.vol is None:
@@ -910,6 +932,92 @@ class SourceVolume:
             return gain, pct, muted
         except Exception:
             return None
+
+
+def local_ip():
+    """This PC's address on the home network (no packets are sent)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+class RemoteServer:
+    """Serves the phone remote. Runs on its own thread and never touches the GUI: commands go
+    into `commands` (handled on the GUI thread) and state is read from a snapshot the GUI
+    thread refreshes."""
+
+    def __init__(self, port, key):
+        self.port = port
+        self.key = key
+        self.commands = queue.Queue()
+        self.state = {}
+        self.httpd = None
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _authorised(self):
+                given = self.headers.get("X-Key", "")
+                return hmac.compare_digest(given.encode(), server.key.encode())
+
+            def _send(self, code, body, ctype="application/json"):
+                data = body if isinstance(body, bytes) else body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if path in ("/", "/index.html"):
+                    self._send(200, webui.PAGE, "text/html; charset=utf-8")
+                elif path == "/api/state":
+                    if not self._authorised():
+                        return self._send(403, '{"error": "key"}')
+                    self._send(200, json.dumps(server.state))
+                else:
+                    self._send(404, '{"error": "not found"}')
+
+            def do_POST(self):
+                if self.path.split("?")[0] != "/api/cmd":
+                    return self._send(404, '{"error": "not found"}')
+                if not self._authorised():
+                    return self._send(403, '{"error": "key"}')
+                try:
+                    n = min(int(self.headers.get("Content-Length", 0)), 10000)
+                    cmd = json.loads(self.rfile.read(n) or b"{}")
+                    if not isinstance(cmd, dict):
+                        raise ValueError
+                except (ValueError, json.JSONDecodeError):
+                    return self._send(400, '{"error": "bad json"}')
+                server.commands.put(cmd)
+                self._send(200, '{"ok": true}')
+
+        self.handler = Handler
+
+    def start(self):
+        self.httpd = ThreadingHTTPServer(("0.0.0.0", self.port), self.handler)
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        log.info("phone remote listening on port %d", self.port)
+
+    def stop(self):
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+
+    def url(self):
+        return f"http://{local_ip()}:{self.port}/?k={self.key}"
 
 
 def list_devices(pa):
@@ -1059,6 +1167,12 @@ class App:
         self.cal = None
         self.cal_thread = None
         self.cal_result = None
+        self.cal_remote = False
+        self.from_remote = False
+        self.remote_msg = ""
+        self.remote = None
+        self._poll_gen = 0
+        self.src_volume = None
 
         root.title("SurroundSplit")
         root.resizable(False, False)
@@ -1118,6 +1232,7 @@ class App:
         ttk.Button(bottom, text="Sync clicks (all speakers)", command=self.sync_clicks).pack(side="left", padx=6)
         self.auto_btn = ttk.Button(bottom, text="Auto-sync with mic", command=self.auto_sync)
         self.auto_btn.pack(side="left")
+        ttk.Button(bottom, text="Phone remote", command=self.show_remote).pack(side="left", padx=6)
         self.info_var = tk.StringVar(value="Stopped")
         ttk.Label(bottom, textvariable=self.info_var).pack(side="left", padx=10)
 
@@ -1131,6 +1246,8 @@ class App:
         self._build_rows()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._tick()
+        if self.cfg.get("remote_enabled", True):
+            self.start_remote()
 
     # ---- speaker model ----
     def _new_speaker(self, device="(none)", angle=0.0, delay=0, volume=100,
@@ -1144,6 +1261,8 @@ class App:
             "angle2_var": tk.DoubleVar(value=round(angle2)),
             "pair_var": tk.BooleanVar(value=pair),
             "sub_var": tk.BooleanVar(value=sub),
+            "mute": False,
+            "solo": False,
             "delay_var": tk.DoubleVar(value=delay),
             "vol_var": tk.DoubleVar(value=volume),
             "status_var": tk.StringVar(value=""),
@@ -1260,7 +1379,7 @@ class App:
 
     def _sub_toggled(self, k):
         if self.spk[k]["sub_var"].get() and butter is None:
-            messagebox.showinfo("SurroundSplit", "scipy isn't installed, so only the movie's LFE "
+            self.notify("SurroundSplit", "scipy isn't installed, so only the movie's LFE "
                                 "channel goes to the subwoofer (not the bass from the other "
                                 "channels). Run start.bat again to install it.")
         self._push_layout()
@@ -1328,6 +1447,9 @@ class App:
             "mic": self.mic_var.get(),
             "match_volumes": bool(self.match_vol_var.get()),
             "follow_volume": bool(self.follow_var.get()),
+            "remote_enabled": self.cfg.get("remote_enabled", True),
+            "remote_port": int(self.cfg.get("remote_port", REMOTE_PORT)),
+            "remote_key": self.remote.key if self.remote else self.cfg.get("remote_key"),
             "speakers": [{"device": sp["dev_var"].get(),
                           "angle": round(sp["angle"], 1),
                           "pair": bool(sp["pair_var"].get()),
@@ -1417,11 +1539,31 @@ class App:
     def _apply(self, k):
         if self.engine and k < len(self.engine.channels) and self.engine.channels[k]:
             sp = self.spk[k]
+            soloing = any(s["solo"] for s in self.spk)
+            audible = not sp["mute"] and (sp["solo"] or not soloing)
             try:
                 self.engine.channels[k].delay_ms = float(sp["delay_var"].get())
-                self.engine.channels[k].gain = float(sp["vol_var"].get()) / 100.0
+                self.engine.channels[k].gain = float(sp["vol_var"].get()) / 100.0 * audible
             except (tk.TclError, ValueError):
                 pass
+
+    def _apply_all(self):
+        for k in range(len(self.spk)):
+            self._apply(k)
+
+    # ---- messages: a popup when used on the PC, shown on the phone when it came from there ----
+    def notify(self, title, text, error=False):
+        if self.from_remote:
+            self.remote_msg = text
+        elif error:
+            messagebox.showerror(title, text)
+        else:
+            messagebox.showinfo(title, text)
+
+    def ask(self, title, text, remote_default):
+        if self.from_remote:
+            return remote_default
+        return messagebox.askokcancel(title, text)
 
     # ---- run ----
     def toggle(self):
@@ -1434,7 +1576,7 @@ class App:
         try:
             src = self.sources[self.source_labels.index(self.source_var.get())]
         except ValueError:
-            messagebox.showerror("SurroundSplit", "Pick a source first.")
+            self.notify("SurroundSplit", "Pick a source first.", True)
             return
         speakers = []
         for sp in self.spk:
@@ -1442,15 +1584,17 @@ class App:
             speakers.append(self.outputs[self.output_labels.index(name) - 1]
                             if name in self.output_labels and name != "(none)" else None)
         if not any(speakers):
-            messagebox.showerror("SurroundSplit", "Pick a device for at least one speaker.")
+            self.notify("SurroundSplit", "Pick a device for at least one speaker.", True)
             return
         src_name = src["name"].replace(" [Loopback]", "")
         if any(s and s["name"] == src_name for s in speakers):
-            if not messagebox.askyesno(
+            if not self.ask(
                     "SurroundSplit",
                     "One of your speakers is also the source device, so it will play the full "
                     "mix *and* its own channel.\n\nSet the Windows default output to a virtual "
-                    "device (e.g. CABLE Input) instead. Start anyway?"):
+                    "device (e.g. CABLE Input) instead. Start anyway?", False):
+                self.notify("SurroundSplit", "Not started: a speaker is also the source device. "
+                            "Change it on the PC.", True)
                 return
         layouts = self.layouts()
         names = [self.name(k) for k in range(len(self.spk))]
@@ -1462,13 +1606,15 @@ class App:
                 self.engine.stop()
             self.engine = None
             log.exception("start failed")
-            messagebox.showerror("SurroundSplit", f"Could not start audio:\n{e}\n\nDetails: {LOG_PATH}")
+            self.notify("SurroundSplit", f"Could not start audio:\n{e}\n\nDetails: {LOG_PATH}", True)
             return
         for k in range(len(self.spk)):
             self._apply(k)
         self._set_auto()
         self.src_volume = SourceVolume(src["name"]) if src.get("isLoopbackDevice") else None
-        self._poll_volume()
+        self.remote_msg = ""
+        self._poll_gen += 1
+        self._poll_volume(self._poll_gen)
         layout = CHANNEL_LAYOUTS.get(self.engine.in_ch, f"{self.engine.in_ch} ch")
         self.info_var.set(f"Running - source {layout} @ {self.engine.in_rate} Hz")
         log.info("started: source %s; %s", layout, {
@@ -1490,7 +1636,7 @@ class App:
 
     def test(self, k):
         if not (self.engine and k < len(self.engine.channels) and self.engine.channels[k]):
-            messagebox.showinfo("SurroundSplit", "Give this speaker a device and press Start first.")
+            self.notify("SurroundSplit", "Give this speaker a device and press Start first.")
             return
         self.select(k)
         ch = self.engine.channels[k]
@@ -1498,7 +1644,7 @@ class App:
 
     def sync_clicks(self):
         if not self.engine:
-            messagebox.showinfo("SurroundSplit", "Start first.")
+            self.notify("SurroundSplit", "Start first.")
             return
         for ch in self.engine.channels:
             if ch:
@@ -1506,27 +1652,29 @@ class App:
 
     def auto_sync(self):
         if not self.engine:
-            messagebox.showinfo("SurroundSplit", "Start first, then run auto-sync.")
+            self.notify("SurroundSplit", "Start first, then run auto-sync.")
             return
         if self.cal_thread:
             return
         if self.mic_var.get() not in self.mic_labels:
-            messagebox.showerror("SurroundSplit", "Pick a microphone first.")
+            self.notify("SurroundSplit", "Pick a microphone first (on the PC).", True)
             return
         mic = self.mics[self.mic_labels.index(self.mic_var.get())]
-        if not messagebox.askokcancel(
+        if not self.ask(
                 "Auto-sync",
                 "Put the microphone where you sit, facing the middle of the room, and keep "
                 "quiet for about 20 seconds.\n\nEach speaker will play a few sweep tones.\n\n"
-                "Avoid a Bluetooth headset mic - it switches Bluetooth into low-quality call mode."):
+                "Avoid a Bluetooth headset mic - it switches Bluetooth into low-quality call mode.", True):
             return
+        self.cal_remote = self.from_remote
+        self.remote_msg = "Auto-sync running... keep quiet."
         self.cal = MicCalibrator(self.engine, self.pa, mic)
         self.cal_result = None
         try:
             self.cal.open_mic()
         except CalibrationError as e:
             log.exception("mic open failed")
-            messagebox.showerror("Auto-sync failed", str(e))
+            self.notify("Auto-sync failed", str(e), True)
             return
 
         def work():
@@ -1546,8 +1694,15 @@ class App:
         self.cal.close_mic()
         self.auto_btn.config(state="normal")
         self.start_btn.config(state="normal")
+        self.from_remote = self.cal_remote          # report back where it was started
+        try:
+            self._report_auto_sync(kind, data)
+        finally:
+            self.from_remote = False
+
+    def _report_auto_sync(self, kind, data):
         if kind == "error":
-            messagebox.showerror("Auto-sync failed", data)
+            self.notify("Auto-sync failed", data, True)
             return
         match = self.match_vol_var.get()
         lines, notes = [], []
@@ -1576,12 +1731,12 @@ class App:
             if match:
                 msg += "\n\nVolume matching was limited so no speaker gets muted. Fix the speaker " \
                        "volumes above and run auto-sync again for an exact match."
-        messagebox.showinfo("Auto-sync done", msg + "\n\nPress 'Sync clicks' to double-check by ear.")
+        self.notify("Auto-sync done", msg + "\n\nPress 'Sync clicks' to double-check by ear.")
 
-    def _poll_volume(self):
+    def _poll_volume(self, gen):
         """Every 100 ms: copy the source device's Windows volume/mute into the mix."""
         eng = self.engine
-        if not eng:
+        if not eng or gen != self._poll_gen:
             return
         r = self.src_volume.read() if (self.src_volume and self.follow_var.get()) else None
         if r is None:
@@ -1591,7 +1746,164 @@ class App:
             gain, pct, muted = r
             eng.master = gain
             self.vol_text = "  - muted" if muted else f"  - volume {pct}%"
-        self.root.after(100, self._poll_volume)
+        self.root.after(100, self._poll_volume, gen)
+
+    def start_remote(self):
+        key = self.cfg.get("remote_key") or secrets.token_hex(3)
+        self.remote = RemoteServer(int(self.cfg.get("remote_port", REMOTE_PORT)), key)
+        try:
+            self.remote.start()
+        except OSError as e:
+            log.warning("phone remote could not start: %s", e)
+            self.remote_error = f"Phone remote couldn't start on port {self.remote.port}: {e}"
+            self.remote = None
+            return
+        self._save_config()
+        self._remote_loop()
+
+    def _remote_loop(self):
+        if not self.remote:
+            return
+        for _ in range(50):
+            try:
+                cmd = self.remote.commands.get_nowait()
+            except queue.Empty:
+                break
+            self.from_remote = True
+            try:
+                self._remote_cmd(cmd)
+            except Exception:
+                log.exception("remote command failed: %s", cmd)
+            finally:
+                self.from_remote = False
+        try:
+            self.remote.state = self._remote_state()
+        except Exception:
+            log.exception("remote state")
+        self.root.after(100, self._remote_loop)
+
+    def _remote_cmd(self, c):
+        cmd = c.get("cmd")
+        if cmd == "start":
+            if not self.engine and not self.cal_thread:
+                self.start()
+        elif cmd == "stop":
+            if self.engine and not self.cal_thread:
+                self.stop()
+        elif cmd == "clicks":
+            self.sync_clicks()
+        elif cmd == "autosync":
+            self.auto_sync()
+        elif cmd == "test":
+            self.test(int(c["i"]))
+        elif cmd == "source_volume" and self.src_volume:
+            self.src_volume.set_pct(float(c["pct"]))
+        elif cmd == "source_mute" and self.src_volume:
+            self.src_volume.set_mute(bool(c["on"]))
+        elif cmd == "global":
+            key, value = c.get("key"), c.get("value")
+            if key == "rear_mode" and value in ("ambience", "mono", "off"):
+                self.rear_var.set(value)
+                if self.engine:
+                    self.engine.set_rear_mode(value)
+            elif key == "auto_upmix":
+                self.auto_var.set(bool(value))
+                self._set_auto()
+            elif key == "follow_volume":
+                self.follow_var.set(bool(value))
+            elif key == "match_volumes":
+                self.match_vol_var.set(bool(value))
+            self._save_config()
+        elif cmd == "set":
+            k = int(c["i"])
+            if not 0 <= k < len(self.spk):
+                return
+            sp, field, value = self.spk[k], c.get("field"), c.get("value")
+            if field == "volume":
+                sp["vol_var"].set(int(min(max(float(value), 0), 150)))
+                self._apply(k)
+            elif field == "delay":
+                sp["delay_var"].set(int(min(max(float(value), 0), 1000)))
+                self._apply(k)
+            elif field in ("angle", "angle2"):
+                self.set_angle(k, float(value), 0 if field == "angle" else 1)
+            elif field in ("mute", "solo"):
+                sp[field] = bool(value)
+                self._apply_all()
+                self.map.redraw()
+                return
+            elif field == "sub":
+                sp["sub_var"].set(bool(value))
+                self._sub_toggled(k)
+            elif field == "pair":
+                if bool(value) != bool(sp["pair_var"].get()) and not self.cal_thread:
+                    sp["pair_var"].set(bool(value))
+                    self._pair_toggled(k)
+            self._save_config()
+
+    def _remote_state(self):
+        eng = self.engine
+        vol = self.src_volume.read() if (eng and self.src_volume) else None
+        speakers = []
+        for k, sp in enumerate(self.spk):
+            dev = sp["dev_var"].get()
+            speakers.append({
+                "name": self.name(k), "device": short_name(dev), "used": dev != "(none)",
+                "color": SPEAKER_COLORS[k % len(SPEAKER_COLORS)],
+                "angle": round(sp["angle"]), "angle2": round(sp["angle2"]),
+                "pair": bool(sp["pair_var"].get()), "sub": bool(sp["sub_var"].get()),
+                "volume": round(self._num(sp["vol_var"], 100)), "delay": round(self._num(sp["delay_var"], 0)),
+                "mute": sp["mute"], "solo": sp["solo"], "status": sp["status_var"].get(),
+            })
+        return {
+            "running": eng is not None, "info": self.info_var.get(),
+            "calibrating": self.cal_thread is not None,
+            "cal_progress": self.cal.progress if (self.cal_thread and self.cal) else 0,
+            "message": self.remote_msg,
+            "source_volume": vol[1] if vol else None, "source_muted": vol[2] if vol else False,
+            "rear_mode": self.rear_var.get(), "auto_upmix": bool(self.auto_var.get()),
+            "follow_volume": bool(self.follow_var.get()), "match_volumes": bool(self.match_vol_var.get()),
+            "guides": CHANNEL_GUIDES, "speakers": speakers,
+        }
+
+    def show_remote(self):
+        """Window with the phone link and a QR code to scan."""
+        win = tk.Toplevel(self.root)
+        win.title("Phone remote")
+        win.resizable(False, False)
+        if not self.remote:
+            ttk.Label(win, text=getattr(self, "remote_error", "Phone remote is off."), wraplength=360,
+                      padding=16).pack()
+            return
+        url = self.remote.url()
+        ttk.Label(win, text="Scan with your phone's camera (same Wi-Fi as this PC):",
+                  padding=(16, 12, 16, 4)).pack()
+        try:
+            import qrcode
+            qr = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+            qr.add_data(url)
+            qr.make(fit=True)
+            matrix = qr.get_matrix()
+            cell = max(4, 260 // len(matrix))
+            size = cell * len(matrix)
+            cv = tk.Canvas(win, width=size, height=size, background="white", highlightthickness=0)
+            for y, row in enumerate(matrix):
+                for x, on in enumerate(row):
+                    if on:
+                        cv.create_rectangle(x * cell, y * cell, (x + 1) * cell, (y + 1) * cell,
+                                            fill="black", outline="")
+            cv.pack(padx=16, pady=4)
+        except ImportError:
+            ttk.Label(win, text="(install the 'qrcode' package to show a QR code here)",
+                      foreground="#666").pack()
+        e = ttk.Entry(win, width=44, justify="center")
+        e.insert(0, url)
+        e.state(["readonly"])
+        e.pack(padx=16, pady=(8, 2))
+        ttk.Label(win, text=f"Key: {self.remote.key}", foreground="#666").pack()
+        ttk.Label(win, text="The first time, allow SurroundSplit through Windows Firewall on\n"
+                            "Private networks, or the phone can't connect.",
+                  foreground="#666", justify="center", padding=(16, 6, 16, 14)).pack()
 
     def _tick(self):
         if self.engine:
@@ -1621,6 +1933,11 @@ class App:
                         text += f"   restarts {eng.restarts[k]}"
                 if eng.out_api[k] and "WASAPI" not in eng.out_api[k]:
                     text += f"   (via {eng.out_api[k]})"
+                sp = self.spk[k]
+                if sp["mute"]:
+                    text = "MUTED  " + text
+                elif any(s["solo"] for s in self.spk):
+                    text = ("SOLO  " if sp["solo"] else "(silent: another speaker is solo)  ") + text
                 self.spk[k]["status_var"].set(text)
         if self.cal_thread:
             if self.cal_result is not None:
@@ -1630,6 +1947,8 @@ class App:
         self.root.after(200 if self.cal_thread else 500, self._tick)
 
     def close(self):
+        if self.remote:
+            self.remote.stop()
         if self.cal:
             self.cal.close_mic()
         self.stop()

@@ -245,3 +245,34 @@ def test_source_volume_handles_missing_device():
     if sys.platform == "win32":                     # the Core Audio lookup itself must work
         assert sv.error is None, sv.error
         print("playback endpoints seen:", sv.endpoints)
+
+
+# ---------------------------------------------------------------- phone remote server
+def test_remote_server_page_auth_and_commands():
+    import json
+    import urllib.error
+    import urllib.request
+    srv = ss.RemoteServer(0, "abc123")              # port 0 = any free port
+    srv.start()
+    port = srv.httpd.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        page = urllib.request.urlopen(base + "/").read().decode()
+        assert "SurroundSplit Remote" in page and "/api/state" in page
+        with pytest.raises(urllib.error.HTTPError) as e:   # no key
+            urllib.request.urlopen(base + "/api/state")
+        assert e.value.code == 403
+        srv.state = {"running": True}
+        req = urllib.request.Request(base + "/api/state", headers={"X-Key": "abc123"})
+        assert json.loads(urllib.request.urlopen(req).read()) == {"running": True}
+        req = urllib.request.Request(base + "/api/cmd", data=b'{"cmd": "set", "i": 0, "field": "delay", "value": 42}',
+                                     headers={"X-Key": "wrong", "Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(req)
+        assert srv.commands.empty()                   # wrong key -> nothing queued
+        req = urllib.request.Request(base + "/api/cmd", data=b'{"cmd": "set", "i": 0, "field": "delay", "value": 42}',
+                                     headers={"X-Key": "abc123", "Content-Type": "application/json"})
+        assert json.loads(urllib.request.urlopen(req).read()) == {"ok": True}
+        assert srv.commands.get_nowait() == {"cmd": "set", "i": 0, "field": "delay", "value": 42}
+    finally:
+        srv.stop()
