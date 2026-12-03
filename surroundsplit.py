@@ -870,6 +870,8 @@ class SourceVolume:
     def __init__(self, device_name):
         self.name = device_name.replace(" [Loopback]", "")
         self.vol = None
+        self.error = None
+        self.endpoints = []                           # names of the playback devices seen
         try:
             import comtypes
             from ctypes import cast, POINTER
@@ -884,13 +886,16 @@ class SourceVolume:
             coll = enum.EnumAudioEndpoints(0, 1)      # eRender, DEVICE_STATE_ACTIVE
             for i in range(coll.GetCount()):
                 imm = coll.Item(i)
-                if AudioUtilities.CreateDevice(imm).FriendlyName == self.name:
+                name = AudioUtilities.CreateDevice(imm).FriendlyName
+                self.endpoints.append(name)
+                if name == self.name:
                     iface = imm.Activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None)
                     self.vol = cast(iface, POINTER(IAudioEndpointVolume))
                     break
             log.info("source volume control for '%s': %s", self.name,
                      "found" if self.vol else "not found")
         except Exception as e:
+            self.error = repr(e)
             log.warning("can't follow the source volume (%s): %s", self.name, e)
 
     def read(self):

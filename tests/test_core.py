@@ -242,3 +242,6 @@ def test_source_volume_handles_missing_device():
     sv = ss.SourceVolume("No Such Device (nowhere) [Loopback]")
     assert sv.name == "No Such Device (nowhere)"
     assert sv.read() is None
+    if sys.platform == "win32":                     # the Core Audio lookup itself must work
+        assert sv.error is None, sv.error
+        print("playback endpoints seen:", sv.endpoints)
