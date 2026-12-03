@@ -271,7 +271,6 @@ class SpeakerChannel:
         self.max_frames = int(self.in_rate * 4)
         self._applied_delay = None
         self.last_pull = None
-        self.level = np.zeros(self.width, np.float32)   # what's being sent right now (RMS)
 
     def target_frames(self):
         return (BASE_LATENCY_MS + self._delay()) * self.in_rate / 1000.0
@@ -369,19 +368,14 @@ class SpeakerChannel:
                 self.overlay = self.overlay[m:]
 
             out *= self._gain()
-            out = np.clip(out, -1.0, 1.0)
-            # metered as it leaves: after delay, volume, mute/solo; falls back over ~0.3 s
-            self.level = np.maximum(np.sqrt(np.mean(out * out, axis=0)), self.level * 0.8)
-            return out
+            return np.clip(out, -1.0, 1.0)
 
     def status(self):
         with self.lock:
             if self.starving:
                 return "waiting for audio"
             ms = len(self.buf) / self.in_rate * 1000.0
-            peak = float(self.level.max()) if len(self.level) else 0.0
-            lvl = f"{20 * np.log10(peak):4.0f} dB" if peak > 1e-5 else "silent"
-            return (f"level {lvl}   buffer {ms:4.0f} ms   speed {self.correction * 100:+.3f}%   "
+            return (f"buffer {ms:5.0f} ms   speed {self.correction * 100:+.3f}%   "
                     f"dropouts {self.underruns}")
 
 
@@ -691,23 +685,6 @@ class Engine:
         self.rear_mode = mode
         self._rebuild()
 
-    def levels(self):
-        """Live levels for the visualiser: what each speaker position is playing, and how
-        much is arriving on each source channel. 'disp' is 0..1 on a 60 dB scale."""
-        def disp(x):
-            return [round(float(np.clip((20 * np.log10(v + 1e-9) + 60) / 60, 0, 1)), 3) for v in x]
-        spk = []
-        for k, ch in enumerate(self.channels):
-            if ch is None:
-                spk.append(None)
-                continue
-            lv = ch.level
-            spk.append({"lin": [round(float(v), 5) for v in lv], "disp": disp(lv),
-                        "angles": list(self.layouts[k]["angles"])})
-        il = getattr(self, "in_level", np.zeros(self.in_ch))
-        return {"in": disp(il), "in_angles": source_angles(self.in_ch), "spk": spk,
-                "upmix": bool(self.upmixing())}
-
     def set_center_fill(self, on):
         self.center_fill = bool(on)
         self._rebuild()
@@ -732,11 +709,6 @@ class Engine:
                 if amt > 0:
                     m = m * (1.0 - amt) + self.up_matrix * amt
             feeds = data @ m
-            prev = getattr(self, "in_level", None)
-            if prev is None or len(prev) != self.in_ch:
-                prev = np.zeros(self.in_ch, np.float32)
-            self.in_level = np.maximum(np.sqrt(np.mean(data * data, axis=0)) * self._master_now,
-                                       prev * 0.85)
             subs, cols = self.subs, self.cols
             if subs and self.sos is not None:
                 bass, self.zi = sosfilt(self.sos, data @ self.bass_weights, zi=self.zi)
@@ -930,14 +902,6 @@ def open_robust(pa, dev, is_input, make_cb, block_ms, start=False):
     raise OSError(f"Couldn't open '{dev['name']}' ({errors[0] if errors else 'no attempts'}).")
 
 
-def slider_gain(scalar):
-    """Windows volume slider (0..1) -> amplitude gain, using the curve Windows uses for
-    ordinary sound cards (50 % = about -10 dB, 10 % = about -33 dB). Virtual devices such
-    as VB-CABLE can report a much wider dB scale, which made the slider far too strong."""
-    scalar = min(max(float(scalar), 0.0), 1.0)
-    return 0.0 if scalar <= 0 else float(scalar ** 1.66)
-
-
 class SourceVolume:
     """Reads a playback device's Windows volume slider and mute (e.g. CABLE Input), so the
     volume keys keep working: WASAPI loopback captures audio *before* that volume is applied.
@@ -947,7 +911,6 @@ class SourceVolume:
         self.name = device_name.replace(" [Loopback]", "")
         self.vol = None
         self.error = None
-        self._last_pct = None
         self.endpoints = []                           # names of the playback devices seen
         try:
             import comtypes
@@ -968,11 +931,6 @@ class SourceVolume:
                 if name == self.name:
                     iface = imm.Activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None)
                     self.vol = cast(iface, POINTER(IAudioEndpointVolume))
-                    try:
-                        lo, hi, step = self.vol.GetVolumeRange()
-                        log.info("source volume range: %.1f to %.1f dB", lo, hi)
-                    except Exception:
-                        pass
                     break
             log.info("source volume control for '%s': %s", self.name,
                      "found" if self.vol else "not found")
@@ -1000,17 +958,9 @@ class SourceVolume:
             return None
         try:
             muted = bool(self.vol.GetMute())
-            scalar = float(self.vol.GetMasterVolumeLevelScalar())
-            pct = round(scalar * 100)
-            gain = 0.0 if muted else slider_gain(scalar)
-            if pct != self._last_pct:              # record what the device reports, for the log
-                self._last_pct = pct
-                try:
-                    db = float(self.vol.GetMasterVolumeLevel())
-                except Exception:
-                    db = float("nan")
-                log.info("source volume %d%% (device reports %.1f dB) -> gain %.1f dB",
-                         pct, db, 20 * np.log10(gain + 1e-9))
+            db = float(self.vol.GetMasterVolumeLevel())
+            pct = round(float(self.vol.GetMasterVolumeLevelScalar()) * 100)
+            gain = 0.0 if muted else float(10 ** (db / 20.0))
             return gain, pct, muted
         except Exception:
             return None
@@ -1038,7 +988,6 @@ class RemoteServer:
         self.key = key
         self.commands = queue.Queue()
         self.state = {}
-        self.levels_fn = lambda: {}
         self.httpd = None
         server = self
 
@@ -1067,14 +1016,6 @@ class RemoteServer:
                     if not self._authorised():
                         return self._send(403, '{"error": "key"}')
                     self._send(200, json.dumps(server.state))
-                elif path == "/api/levels":
-                    if not self._authorised():
-                        return self._send(403, '{"error": "key"}')
-                    try:
-                        body = json.dumps(server.levels_fn())
-                    except Exception:
-                        body = "{}"
-                    self._send(200, body)
                 else:
                     self._send(404, '{"error": "not found"}')
 
@@ -1215,52 +1156,6 @@ class SpeakerMap(tk.Canvas):
                 ly = y + d + 2 if y < self.SIZE - 30 else y - d - 14
                 self.create_text(lx, ly, text=label, fill="#333", anchor="n", font=("Segoe UI", 8))
 
-    @staticmethod
-    def _tint(color, amount, bg="#f7f7f7"):
-        """Blend a colour towards the background (tk has no transparency)."""
-        c = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
-        b = [int(bg[i:i + 2], 16) for i in (1, 3, 5)]
-        return "#%02x%02x%02x" % tuple(int(bb + (cc - bb) * amount) for cc, bb in zip(c, b))
-
-    def draw_levels(self, lv):
-        """Glow around each speaker = what it's playing; dot inside = where the sound is;
-        small glows on the channel labels = what's arriving on each source channel."""
-        self.delete("meter")
-        if not lv or not lv.get("spk"):
-            return
-        R, c = self.RING, self.SIZE / 2
-        for lvl, ang in zip(lv.get("in", []), lv.get("in_angles", [])):
-            if ang is None or lvl <= 0.02:
-                continue
-            x, y = self._xy(ang, R - 22)
-            r = 4 + 9 * lvl
-            self.create_oval(x - r, y - r, x + r, y + r, outline="", tags="meter",
-                             fill=self._tint("#868e96", 0.25 + 0.5 * lvl))
-        vx = vy = total = 0.0
-        loudest = 0.0
-        for k, entry in enumerate(lv["spk"]):
-            if not entry:
-                continue
-            color = SPEAKER_COLORS[k % len(SPEAKER_COLORS)]
-            for a, d, lin in zip(entry["angles"], entry["disp"], entry["lin"]):
-                if d > 0.02:
-                    x, y = self._xy(a, R)
-                    r = self.DOT + 3 + 15 * d
-                    self.create_oval(x - r, y - r, x + r, y + r, outline="", tags="meter",
-                                     fill=self._tint(color, 0.15 + 0.45 * d))
-                loudest = max(loudest, d)
-                p = lin * lin
-                vx += p * np.sin(np.radians(a))
-                vy += p * np.cos(np.radians(a))
-                total += p
-        if total > 0 and loudest > 0.05:          # only when a speaker is visibly glowing
-            mag = min(1.0, np.hypot(vx, vy) / total)
-            ang = np.degrees(np.arctan2(vx, vy))
-            x, y = self._xy(ang, R * 0.8 * mag)
-            self.create_line(c, c, x, y, fill="#adb5bd", width=2, tags="meter")
-            self.create_oval(x - 6, y - 6, x + 6, y + 6, fill="#212529", outline="", tags="meter")
-        self.tag_lower("meter")
-
     def _hit(self, x, y):
         best, best_d = None, self.DOT + 6
         for k in range(len(self.app.spk)):
@@ -1354,8 +1249,7 @@ class App:
         left.grid(row=1, column=0, sticky="n", **pad)
         self.map = SpeakerMap(left, self)
         self.map.pack()
-        ttk.Label(left, text="Drag speakers to where they are in the room. Shift = fine steps.\n"
-                             "While playing: glow = what each speaker plays, dot = where the sound is.",
+        ttk.Label(left, text="Drag speakers to where they are in the room.\nShift = fine steps.",
                   foreground="#666", justify="center").pack(pady=(4, 0))
         btns = ttk.Frame(left)
         btns.pack(pady=4)
@@ -1387,7 +1281,6 @@ class App:
         self._build_rows()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._tick()
-        self._levels_tick()
         if self.cfg.get("remote_enabled", True):
             self.start_remote()
 
@@ -1897,19 +1790,6 @@ class App:
             self.vol_text = "  - muted" if muted else f"  - volume {pct}%"
         self.root.after(100, self._poll_volume, gen)
 
-    def _levels_tick(self):
-        """~15 times a second: update the live meters on the room map."""
-        try:
-            if self.engine:
-                self.map.draw_levels(self.engine.levels())
-                self._meters_on = True
-            elif getattr(self, "_meters_on", False):
-                self.map.delete("meter")
-                self._meters_on = False
-        except Exception:
-            log.exception("levels")
-        self.root.after(66, self._levels_tick)
-
     def start_remote(self):
         key = self.cfg.get("remote_key") or secrets.token_hex(3)
         self.remote = RemoteServer(int(self.cfg.get("remote_port", REMOTE_PORT)), key)
@@ -1920,14 +1800,8 @@ class App:
             self.remote_error = f"Phone remote couldn't start on port {self.remote.port}: {e}"
             self.remote = None
             return
-        self.remote.levels_fn = self._levels_snapshot
         self._save_config()
         self._remote_loop()
-
-    def _levels_snapshot(self):
-        """Called from the web server's thread: only reads the engine, never touches tk."""
-        eng = self.engine
-        return eng.levels() if eng else {"spk": []}
 
     def _remote_loop(self):
         if not self.remote:

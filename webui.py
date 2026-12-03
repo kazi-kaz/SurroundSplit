@@ -73,9 +73,7 @@ PAGE = r"""<!DOCTYPE html>
 
   <div class="card">
     <svg id="map" viewBox="0 0 300 300"></svg>
-    <div class="status" style="text-align:center">Drag a speaker to move it. Screen is at the top.<br>
-    While playing: glow = what each speaker plays, white dot = where the sound is,
-    grey glows = which channels are coming in.</div>
+    <div class="status" style="text-align:center">Drag a speaker to move it. Screen is at the top.</div>
   </div>
 
   <div id="speakers"></div>
@@ -231,7 +229,6 @@ function drawMap() {
            <circle cx="${C}" cy="${C}" r="${R}" fill="none" stroke="#3a3f49" stroke-width="2" stroke-dasharray="5 4"/>`;
   for (const [lbl, a] of S.guides) { const [x, y] = xy(a, R - 20);
     h += `<text x="${x}" y="${y + 4}" fill="#5c6370" font-size="10" text-anchor="middle">${lbl}</text>`; }
-  h += `<g id="meters">${meterHTML}</g>`;
   h += `<circle cx="${C}" cy="${C}" r="12" fill="#2a2e36" stroke="#5c6370"/><path d="M${C - 5} ${C - 10} L${C + 5} ${C - 10} L${C} ${C - 19}Z" fill="#5c6370"/>`;
   S.speakers.forEach((s, i) => {
     const spots = s.pair ? [[0, s.angle], [1, s.angle2]] : [[0, s.angle]];
@@ -247,49 +244,6 @@ function drawMap() {
   });
   svg.innerHTML = h;
 }
-// ---------- live visualiser ----------
-let meterHTML = '';
-function drawMeters(LV) {
-  let h = '';
-  (LV.in || []).forEach((lvl, n) => {                // source channels on their labels
-    const a = (LV.in_angles || [])[n];
-    if (lvl > 0.02 && a !== null && a !== undefined) { const [x, y] = xy(a, R - 20);
-      h += `<circle cx="${x}" cy="${y}" r="${4 + 10 * lvl}" fill="#adb5bd" opacity="${0.15 + 0.45 * lvl}"/>`; }
-    if (a === null && lvl > 0.02)                    // LFE: a bar under the listener
-      h += `<rect x="${C - 20}" y="${C + 22}" width="${40 * lvl}" height="4" rx="2" fill="#adb5bd" opacity=".8"/>`;
-  });
-  let vx = 0, vy = 0, tot = 0, loudest = 0;
-  (LV.spk || []).forEach((e, k) => {
-    if (!e || !S || !S.speakers[k]) return;
-    const color = S.speakers[k].color;
-    e.angles.forEach((a, j) => {
-      const d = e.disp[j], p = e.lin[j] * e.lin[j];
-      loudest = Math.max(loudest, d);
-      if (d > 0.02) { const [x, y] = xy(a);
-        h += `<circle cx="${x}" cy="${y}" r="${19 + 16 * d}" fill="${color}" opacity="${0.12 + 0.4 * d}"/>`; }
-      vx += p * Math.sin(a * Math.PI / 180); vy += p * Math.cos(a * Math.PI / 180); tot += p;
-    });
-  });
-  if (tot > 0 && loudest > 0.05) {          // only when a speaker is visibly glowing
-    const mag = Math.min(1, Math.hypot(vx, vy) / tot), ang = Math.atan2(vx, vy) * 180 / Math.PI;
-    const [x, y] = xy(ang, R * 0.8 * mag);
-    h += `<line x1="${C}" y1="${C}" x2="${x}" y2="${y}" stroke="#ffffff" stroke-opacity=".35" stroke-width="2"/>
-          <circle cx="${x}" cy="${y}" r="7" fill="#fff"/>`;
-  }
-  meterHTML = h;
-  const g = $('meters'); if (g) g.innerHTML = h;
-}
-async function levelLoop() {
-  if (!document.hidden && S && S.running && KEY) {
-    try {
-      const r = await fetch('/api/levels', { headers: { 'X-Key': KEY } });
-      if (r.ok) drawMeters(await r.json());
-    } catch (e) {}
-  } else if (meterHTML) { meterHTML = ''; const g = $('meters'); if (g) g.innerHTML = ''; }
-  setTimeout(levelLoop, 70);
-}
-levelLoop();
-
 const angleThrottled = throttle((i, j, a) => api('set', { i, field: j ? 'angle2' : 'angle', value: a }), 120);
 function svgAngle(ev) {
   const svg = $('map'), r = svg.getBoundingClientRect();
