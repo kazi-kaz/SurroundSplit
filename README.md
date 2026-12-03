@@ -28,9 +28,11 @@ on). Each channel is panned between the two speakers nearest that direction on y
 so it sounds like it comes from the right place whatever your layout is. Each output keeps
 its own adaptive resampler, so speakers with different clocks don't drift apart.
 
-If the source is only stereo, speakers behind you get the "ambience" (L − R) signal, the way
-old Dolby matrix surround did. Voices and anything panned centre drop out, so you mostly hear
-reverb and wide effects behind you. Switch to `mono` or `off` in the "Rear from stereo"
+If the source is only stereo, the speakers beside and behind you get "ambience" derived
+from it, the way a receiver's stereo-to-surround mode works: side speakers lean towards their
+own side (left speaker ≈ L − 0.7R, right ≈ R − 0.7L), and a speaker straight behind you gets
+L − R. Voices and anything panned centre mostly drop out, so you hear reverb and wide effects
+around you. Front speakers aren't affected. Switch to `mono` or `off` in the "Rear from stereo"
 dropdown.
 
 If you have a speaker straight in front of you (within 15° of the screen), stereo content

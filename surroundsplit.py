@@ -125,7 +125,10 @@ def pan_gains(angle, speaker_angles):
 
 
 def has_rear(speaker_angles):
-    return any(abs(wrap180(a)) > 90 for a in speaker_angles)
+    """Any speaker beside or behind you (a surround speaker)."""
+    return any(abs(wrap180(a)) >= 75 for a in speaker_angles)
+
+
 
 
 def has_center(speaker_angles):
@@ -134,8 +137,8 @@ def has_center(speaker_angles):
 
 def upmix_matrix(channels, speaker_angles, rear_mode="ambience", center_fill=True):
     """Stereo (the source's first two channels) spread over the speakers: L/R at -+30 degrees,
-    a derived centre (L + R) if a speaker sits in front of you, and a derived ambience/mono
-    signal from directly behind if any speaker is behind you."""
+    a derived centre (L + R) if a speaker sits in front of you, and derived left/right
+    ambience (or mono) spread over the speakers beside and behind you."""
     n = len(speaker_angles)
     m = np.zeros((channels, n), dtype=np.float32)
     if n == 0:
@@ -152,13 +155,26 @@ def upmix_matrix(channels, speaker_angles, rear_mode="ambience", center_fill=Tru
         m[0] = 0.85 * m[0] + 0.5 * front
         m[1] = 0.85 * m[1] + 0.5 * front
     if rear_mode != "off" and has_rear(speaker_angles):
-        back = pan_gains(180, speaker_angles)
-        if rear_mode == "ambience":          # classic matrix surround: rear = L - R
-            m[0] += 0.7 * back
-            m[1] -= 0.7 * back
-        else:                                # "mono": rear = L + R
-            m[0] += 0.5 * back
-            m[1] += 0.5 * back
+        surround = [i for i, a in enumerate(speaker_angles) if abs(wrap180(a)) >= 75]
+        g = 0.7 / np.sqrt(max(1.0, len(surround) / 2.0))     # same total level for any count
+        for i in surround:
+            a = wrap180(speaker_angles[i])
+            if rear_mode == "mono":
+                m[0, i] += g * 0.7
+                m[1, i] += g * 0.7
+                continue
+            # Ambience. A speaker at your side gets its own side, mostly: L - 0.7 R on the left,
+            # R - 0.7 L on the right. Towards directly behind it becomes the classic L - R.
+            # Anything common to both sides (voices) is mostly or fully removed, and
+            # front speakers get none of it.
+            t = min(max((abs(a) - 90.0) / 90.0, 0.0), 1.0)
+            k = 0.7 + 0.3 * t
+            if a < 0 or a == 180.0:      # left side (and dead centre behind)
+                m[0, i] += g
+                m[1, i] -= g * k
+            else:
+                m[1, i] += g
+                m[0, i] -= g * k
     return m
 
 

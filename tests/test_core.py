@@ -301,3 +301,29 @@ def test_centre_fill_applies_to_stereo_on_7_1():
     eng = FakeEngine([{"angles": [a]} for a in USER_LAYOUT])
     assert eng.up_matrix[0, 1] > 0.4                     # auto-upmix path (stereo content on 7.1)
     assert eng.matrix[2, 1] > 0.99                       # real 7.1: FC still goes to the centre
+
+
+# ---------------------------------------------------------------- stereo ambience on side speakers
+SIDE_LAYOUT = [-35, 35, 90, -90, 180]   # hifi pair front, Clips at the sides, Charge 5 behind
+
+
+@pytest.mark.parametrize("pair", [25, 35])
+def test_side_speakers_get_stereo_ambience(pair):
+    layout = [-pair, pair, 90, -90, 180]
+    m = ss.upmix_matrix(2, layout, "ambience")
+    assert m[0, 3] > 0.5 and m[1, 2] > 0.5          # left Clip leans left, right Clip leans right
+    assert abs(m[0, 4]) > 0.5                        # the rear speaker isn't left out
+    assert abs((m[0] + m[1])[4]) < 1e-6              # voices cancel fully behind you
+    assert (m[0] + m[1])[2:4].max() < 0.35           # ...and mostly at the sides
+
+
+def test_ambience_never_reaches_front_speakers_and_old_layout_unchanged():
+    m = ss.upmix_matrix(2, [-30, 30, 180], "ambience")
+    np.testing.assert_allclose(m, [[1, 0, 0.7], [0, 1, -0.7]], atol=1e-6)
+    m = ss.upmix_matrix(2, [-30, 30, 90, -90], "ambience")
+    np.testing.assert_allclose(m[:, :2], [[1, 0], [0, 1]], atol=1e-6)
+
+
+def test_mono_rear_mode_reaches_all_surround_speakers():
+    m = ss.upmix_matrix(2, SIDE_LAYOUT, "mono")
+    assert (m[0, 2:] > 0.3).all() and np.allclose(m[0, 2:], m[1, 2:])
