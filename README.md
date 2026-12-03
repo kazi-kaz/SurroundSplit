@@ -33,6 +33,11 @@ old Dolby matrix surround did. Voices and anything panned centre drop out, so yo
 reverb and wide effects behind you. Switch to `mono` or `off` in the "Rear from stereo"
 dropdown.
 
+If you have a speaker straight in front of you (within 15° of the screen), stereo content
+also plays on it: what left and right have in common, such as voices, is sent to the centre
+speaker, the way a receiver's stereo-to-centre mode works. Without this, a centre speaker
+would be silent for anything stereo. Untick "Centre speaker plays stereo too" to turn it off.
+
 ## Setup (one time)
 
 1. Using the source instead of the .exe? Install **Python 3.10+** from python.org (tick "Add to PATH").

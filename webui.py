@@ -83,6 +83,7 @@ PAGE = r"""<!DOCTYPE html>
       <select id="rear" onchange="api('global',{key:'rear_mode',value:this.value})">
         <option value="ambience">ambience</option><option value="mono">mono</option><option value="off">off</option>
       </select></div>
+    <div class="row"><label class="toggle grow"><input type="checkbox" id="center_fill" onchange="api('global',{key:'center_fill',value:this.checked})"> Centre speaker plays stereo too</label></div>
     <div class="row"><label class="toggle grow"><input type="checkbox" id="auto_upmix" onchange="api('global',{key:'auto_upmix',value:this.checked})"> Auto-upmix stereo content on 7.1</label></div>
     <div class="row"><label class="toggle grow"><input type="checkbox" id="follow_volume" onchange="api('global',{key:'follow_volume',value:this.checked})"> Windows volume controls all speakers</label></div>
     <div class="row"><label class="toggle grow"><input type="checkbox" id="match_volumes" onchange="api('global',{key:'match_volumes',value:this.checked})"> Auto-sync also matches volumes</label></div>
@@ -150,7 +151,7 @@ function render() {
   $('calBox').classList.toggle('hidden', !S.calibrating);
   $('calBar').style.width = (S.cal_progress * 100).toFixed(0) + '%';
   $('msg').textContent = S.message || '';
-  for (const k of ['auto_upmix', 'follow_volume', 'match_volumes']) $(k).checked = !!S[k];
+  for (const k of ['auto_upmix', 'center_fill', 'follow_volume', 'match_volumes']) $(k).checked = !!S[k];
   $('rear').value = S.rear_mode;
   // speaker cards: rebuild when the set of speakers changes, otherwise update in place
   const newShape = S.speakers.map(s => s.name + '|' + s.pair).join(',');

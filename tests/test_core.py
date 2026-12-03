@@ -276,3 +276,28 @@ def test_remote_server_page_auth_and_commands():
         assert srv.commands.get_nowait() == {"cmd": "set", "i": 0, "field": "delay", "value": 42}
     finally:
         srv.stop()
+
+
+# ---------------------------------------------------------------- stereo centre fill
+USER_LAYOUT = [-30, 0, 30, 180]     # MPOW (L), Charge 5 (centre), Clip 4 (R), Clip 3 (rear)
+
+
+def test_centre_speaker_gets_stereo():
+    m = ss.upmix_matrix(2, USER_LAYOUT, "ambience")
+    assert m[0, 1] > 0.4 and m[1, 1] > 0.4              # centre gets both L and R
+    assert m[0, 0] > m[0, 1] and m[1, 2] > m[1, 1]      # but L/R still lead on their side
+    mono = m[0] + m[1]                                   # a voice in the middle (L = R)
+    assert mono[1] >= mono[0] * 0.9                      # ...is clearly in the centre speaker
+
+
+def test_centre_fill_can_be_turned_off_and_needs_a_centre_speaker():
+    m = ss.upmix_matrix(2, USER_LAYOUT, "ambience", center_fill=False)
+    assert m[0, 1] == 0 and m[1, 1] == 0
+    m = ss.upmix_matrix(2, [-30, 30, 180], "ambience")   # no speaker in front: unchanged
+    np.testing.assert_allclose(m[:, :2], [[1, 0], [0, 1]], atol=1e-6)
+
+
+def test_centre_fill_applies_to_stereo_on_7_1():
+    eng = FakeEngine([{"angles": [a]} for a in USER_LAYOUT])
+    assert eng.up_matrix[0, 1] > 0.4                     # auto-upmix path (stereo content on 7.1)
+    assert eng.matrix[2, 1] > 0.99                       # real 7.1: FC still goes to the centre

@@ -128,9 +128,14 @@ def has_rear(speaker_angles):
     return any(abs(wrap180(a)) > 90 for a in speaker_angles)
 
 
-def upmix_matrix(channels, speaker_angles, rear_mode="ambience"):
+def has_center(speaker_angles):
+    return any(abs(wrap180(a)) <= 15 for a in speaker_angles)
+
+
+def upmix_matrix(channels, speaker_angles, rear_mode="ambience", center_fill=True):
     """Stereo (the source's first two channels) spread over the speakers: L/R at -+30 degrees,
-    plus a derived ambience/mono signal from directly behind if any speaker is behind you."""
+    a derived centre (L + R) if a speaker sits in front of you, and a derived ambience/mono
+    signal from directly behind if any speaker is behind you."""
     n = len(speaker_angles)
     m = np.zeros((channels, n), dtype=np.float32)
     if n == 0:
@@ -140,6 +145,12 @@ def upmix_matrix(channels, speaker_angles, rear_mode="ambience"):
         return m
     m[0] = pan_gains(-30, speaker_angles)
     m[1] = pan_gains(30, speaker_angles)
+    if center_fill and has_center(speaker_angles):
+        # Like a receiver's stereo-to-centre mode: what L and R share (voices, anything mixed
+        # in the middle) also comes from the centre speaker, so it isn't left silent.
+        front = pan_gains(0, speaker_angles)
+        m[0] = 0.85 * m[0] + 0.5 * front
+        m[1] = 0.85 * m[1] + 0.5 * front
     if rear_mode != "off" and has_rear(speaker_angles):
         back = pan_gains(180, speaker_angles)
         if rear_mode == "ambience":          # classic matrix surround: rear = L - R
@@ -151,12 +162,12 @@ def upmix_matrix(channels, speaker_angles, rear_mode="ambience"):
     return m
 
 
-def layout_matrix(channels, speaker_angles, rear_mode="ambience", spread_lfe=True):
+def layout_matrix(channels, speaker_angles, rear_mode="ambience", spread_lfe=True, center_fill=True):
     """(channels x speakers) matrix: every source channel is panned to the speakers nearest
     its own direction. Stereo sources use the upmix."""
     n = len(speaker_angles)
     if channels <= 2:
-        return upmix_matrix(channels, speaker_angles, rear_mode)
+        return upmix_matrix(channels, speaker_angles, rear_mode, center_fill)
     m = np.zeros((channels, n), dtype=np.float32)
     if n == 0:
         return m
@@ -635,8 +646,9 @@ class Engine:
                 cols[k].append(len(positions))
                 positions.append(a)
         subs = [k for k in live if self.layouts[k].get("sub")]
-        m = layout_matrix(self.in_ch, positions, self.rear_mode, spread_lfe=not subs)
-        u = upmix_matrix(self.in_ch, positions, self.rear_mode)
+        cf = getattr(self, "center_fill", True)
+        m = layout_matrix(self.in_ch, positions, self.rear_mode, spread_lfe=not subs, center_fill=cf)
+        u = upmix_matrix(self.in_ch, positions, self.rear_mode, cf)
         src = source_angles(self.in_ch) if self.in_ch > 2 else []
         lfe = src.index(None) if None in src else None
         # bass that goes to the sub: all full-range channels, plus LFE at full level
@@ -655,6 +667,10 @@ class Engine:
 
     def set_rear_mode(self, mode):
         self.rear_mode = mode
+        self._rebuild()
+
+    def set_center_fill(self, on):
+        self.center_fill = bool(on)
         self._rebuild()
 
     def set_layouts(self, layouts):
@@ -1197,6 +1213,9 @@ class App:
         self.auto_var = tk.BooleanVar(value=self.cfg.get("auto_upmix", True))
         ttk.Checkbutton(rear_row, text="Auto: use this when 5.1/7.1 audio is only stereo (YouTube, music...)",
                         variable=self.auto_var, command=self._set_auto).pack(side="left", padx=8)
+        self.center_var = tk.BooleanVar(value=self.cfg.get("center_fill", True))
+        ttk.Checkbutton(rear_row, text="Centre speaker plays stereo too",
+                        variable=self.center_var, command=self._set_center).pack(side="left", padx=8)
 
         ttk.Label(top, text="Microphone (auto-sync):").grid(row=2, column=0, sticky="w")
         self.mic_var = tk.StringVar()
@@ -1444,6 +1463,7 @@ class App:
             "source": self.source_var.get(),
             "rear_mode": self.rear_var.get(),
             "auto_upmix": bool(self.auto_var.get()),
+            "center_fill": bool(self.center_var.get()),
             "mic": self.mic_var.get(),
             "match_volumes": bool(self.match_vol_var.get()),
             "follow_volume": bool(self.follow_var.get()),
@@ -1532,6 +1552,11 @@ class App:
                 var.set(100 if is_vol else 0)
         self._apply(k)
 
+    def _set_center(self):
+        if self.engine:
+            self.engine.set_center_fill(self.center_var.get())
+        self._save_config()
+
     def _set_auto(self):
         if self.engine:
             self.engine.auto_upmix = bool(self.auto_var.get())
@@ -1600,6 +1625,7 @@ class App:
         names = [self.name(k) for k in range(len(self.spk))]
         try:
             self.engine = Engine(self.pa, src, speakers, layouts, names, self.rear_var.get())
+            self.engine.set_center_fill(self.center_var.get())
             self.engine.start()
         except Exception as e:
             if self.engine:
@@ -1809,6 +1835,9 @@ class App:
             elif key == "auto_upmix":
                 self.auto_var.set(bool(value))
                 self._set_auto()
+            elif key == "center_fill":
+                self.center_var.set(bool(value))
+                self._set_center()
             elif key == "follow_volume":
                 self.follow_var.set(bool(value))
             elif key == "match_volumes":
@@ -1862,6 +1891,7 @@ class App:
             "message": self.remote_msg,
             "source_volume": vol[1] if vol else None, "source_muted": vol[2] if vol else False,
             "rear_mode": self.rear_var.get(), "auto_upmix": bool(self.auto_var.get()),
+            "center_fill": bool(self.center_var.get()),
             "follow_volume": bool(self.follow_var.get()), "match_volumes": bool(self.match_vol_var.get()),
             "guides": CHANNEL_GUIDES, "speakers": speakers,
         }
