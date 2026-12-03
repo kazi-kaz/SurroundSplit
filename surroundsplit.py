@@ -379,7 +379,9 @@ class SpeakerChannel:
             if self.starving:
                 return "waiting for audio"
             ms = len(self.buf) / self.in_rate * 1000.0
-            return (f"buffer {ms:5.0f} ms   speed {self.correction * 100:+.3f}%   "
+            peak = float(self.level.max()) if len(self.level) else 0.0
+            lvl = f"{20 * np.log10(peak):4.0f} dB" if peak > 1e-5 else "silent"
+            return (f"level {lvl}   buffer {ms:4.0f} ms   speed {self.correction * 100:+.3f}%   "
                     f"dropouts {self.underruns}")
 
 
@@ -928,6 +930,14 @@ def open_robust(pa, dev, is_input, make_cb, block_ms, start=False):
     raise OSError(f"Couldn't open '{dev['name']}' ({errors[0] if errors else 'no attempts'}).")
 
 
+def slider_gain(scalar):
+    """Windows volume slider (0..1) -> amplitude gain, using the curve Windows uses for
+    ordinary sound cards (50 % = about -10 dB, 10 % = about -33 dB). Virtual devices such
+    as VB-CABLE can report a much wider dB scale, which made the slider far too strong."""
+    scalar = min(max(float(scalar), 0.0), 1.0)
+    return 0.0 if scalar <= 0 else float(scalar ** 1.66)
+
+
 class SourceVolume:
     """Reads a playback device's Windows volume slider and mute (e.g. CABLE Input), so the
     volume keys keep working: WASAPI loopback captures audio *before* that volume is applied.
@@ -937,6 +947,7 @@ class SourceVolume:
         self.name = device_name.replace(" [Loopback]", "")
         self.vol = None
         self.error = None
+        self._last_pct = None
         self.endpoints = []                           # names of the playback devices seen
         try:
             import comtypes
@@ -957,6 +968,11 @@ class SourceVolume:
                 if name == self.name:
                     iface = imm.Activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None)
                     self.vol = cast(iface, POINTER(IAudioEndpointVolume))
+                    try:
+                        lo, hi, step = self.vol.GetVolumeRange()
+                        log.info("source volume range: %.1f to %.1f dB", lo, hi)
+                    except Exception:
+                        pass
                     break
             log.info("source volume control for '%s': %s", self.name,
                      "found" if self.vol else "not found")
@@ -984,9 +1000,17 @@ class SourceVolume:
             return None
         try:
             muted = bool(self.vol.GetMute())
-            db = float(self.vol.GetMasterVolumeLevel())
-            pct = round(float(self.vol.GetMasterVolumeLevelScalar()) * 100)
-            gain = 0.0 if muted else float(10 ** (db / 20.0))
+            scalar = float(self.vol.GetMasterVolumeLevelScalar())
+            pct = round(scalar * 100)
+            gain = 0.0 if muted else slider_gain(scalar)
+            if pct != self._last_pct:              # record what the device reports, for the log
+                self._last_pct = pct
+                try:
+                    db = float(self.vol.GetMasterVolumeLevel())
+                except Exception:
+                    db = float("nan")
+                log.info("source volume %d%% (device reports %.1f dB) -> gain %.1f dB",
+                         pct, db, 20 * np.log10(gain + 1e-9))
             return gain, pct, muted
         except Exception:
             return None

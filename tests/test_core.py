@@ -359,3 +359,11 @@ def test_levels_endpoint_needs_key():
         assert b'"in": [0.5]' in urllib.request.urlopen(req).read()
     finally:
         srv.stop()
+
+
+def test_slider_gain_follows_windows_curve():
+    assert ss.slider_gain(1.0) == 1.0 and ss.slider_gain(0) == 0
+    db = lambda x: 20 * np.log10(ss.slider_gain(x))
+    assert -11 < db(0.5) < -9          # half volume is about -10 dB, like Windows
+    assert -35 < db(0.1) < -31
+    assert db(0.4) > -15               # a mid-low slider is never near-silent
