@@ -96,6 +96,12 @@ the stereo-pair and subwoofer toggles. There's also a room map you can drag with
 Start/Stop, sync clicks, auto-sync (using the PC's mic), the Windows volume and mute, and the
 stereo/upmix settings.
 
+- **Live visualiser** (on the phone and on the PC's map, while playing): each speaker
+  glows with what it's playing right now, a dot inside the circle moves to where the sound
+  is coming from, and grey glows on the FL/C/SL... labels show which channels are coming in.
+  You can tell real 5.1/7.1 from stereo at a glance. The speaker glows are measured after
+  each speaker's delay and volume, so they follow your sync settings. They still run
+  slightly ahead of what you hear, by the Bluetooth latency.
 - The first time, Windows asks whether to allow SurroundSplit on the network: allow it on
   **Private** networks, or the phone can't connect.
 - The link contains a random key, so other devices on your Wi-Fi can't control it without

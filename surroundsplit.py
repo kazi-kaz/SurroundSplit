@@ -271,6 +271,7 @@ class SpeakerChannel:
         self.max_frames = int(self.in_rate * 4)
         self._applied_delay = None
         self.last_pull = None
+        self.level = np.zeros(self.width, np.float32)   # what's being sent right now (RMS)
 
     def target_frames(self):
         return (BASE_LATENCY_MS + self._delay()) * self.in_rate / 1000.0
@@ -368,7 +369,10 @@ class SpeakerChannel:
                 self.overlay = self.overlay[m:]
 
             out *= self._gain()
-            return np.clip(out, -1.0, 1.0)
+            out = np.clip(out, -1.0, 1.0)
+            # metered as it leaves: after delay, volume, mute/solo; falls back over ~0.3 s
+            self.level = np.maximum(np.sqrt(np.mean(out * out, axis=0)), self.level * 0.8)
+            return out
 
     def status(self):
         with self.lock:
@@ -685,6 +689,23 @@ class Engine:
         self.rear_mode = mode
         self._rebuild()
 
+    def levels(self):
+        """Live levels for the visualiser: what each speaker position is playing, and how
+        much is arriving on each source channel. 'disp' is 0..1 on a 60 dB scale."""
+        def disp(x):
+            return [round(float(np.clip((20 * np.log10(v + 1e-9) + 60) / 60, 0, 1)), 3) for v in x]
+        spk = []
+        for k, ch in enumerate(self.channels):
+            if ch is None:
+                spk.append(None)
+                continue
+            lv = ch.level
+            spk.append({"lin": [round(float(v), 5) for v in lv], "disp": disp(lv),
+                        "angles": list(self.layouts[k]["angles"])})
+        il = getattr(self, "in_level", np.zeros(self.in_ch))
+        return {"in": disp(il), "in_angles": source_angles(self.in_ch), "spk": spk,
+                "upmix": bool(self.upmixing())}
+
     def set_center_fill(self, on):
         self.center_fill = bool(on)
         self._rebuild()
@@ -709,6 +730,11 @@ class Engine:
                 if amt > 0:
                     m = m * (1.0 - amt) + self.up_matrix * amt
             feeds = data @ m
+            prev = getattr(self, "in_level", None)
+            if prev is None or len(prev) != self.in_ch:
+                prev = np.zeros(self.in_ch, np.float32)
+            self.in_level = np.maximum(np.sqrt(np.mean(data * data, axis=0)) * self._master_now,
+                                       prev * 0.85)
             subs, cols = self.subs, self.cols
             if subs and self.sos is not None:
                 bass, self.zi = sosfilt(self.sos, data @ self.bass_weights, zi=self.zi)
@@ -988,6 +1014,7 @@ class RemoteServer:
         self.key = key
         self.commands = queue.Queue()
         self.state = {}
+        self.levels_fn = lambda: {}
         self.httpd = None
         server = self
 
@@ -1016,6 +1043,14 @@ class RemoteServer:
                     if not self._authorised():
                         return self._send(403, '{"error": "key"}')
                     self._send(200, json.dumps(server.state))
+                elif path == "/api/levels":
+                    if not self._authorised():
+                        return self._send(403, '{"error": "key"}')
+                    try:
+                        body = json.dumps(server.levels_fn())
+                    except Exception:
+                        body = "{}"
+                    self._send(200, body)
                 else:
                     self._send(404, '{"error": "not found"}')
 
@@ -1156,6 +1191,50 @@ class SpeakerMap(tk.Canvas):
                 ly = y + d + 2 if y < self.SIZE - 30 else y - d - 14
                 self.create_text(lx, ly, text=label, fill="#333", anchor="n", font=("Segoe UI", 8))
 
+    @staticmethod
+    def _tint(color, amount, bg="#f7f7f7"):
+        """Blend a colour towards the background (tk has no transparency)."""
+        c = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+        b = [int(bg[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#%02x%02x%02x" % tuple(int(bb + (cc - bb) * amount) for cc, bb in zip(c, b))
+
+    def draw_levels(self, lv):
+        """Glow around each speaker = what it's playing; dot inside = where the sound is;
+        small glows on the channel labels = what's arriving on each source channel."""
+        self.delete("meter")
+        if not lv or not lv.get("spk"):
+            return
+        R, c = self.RING, self.SIZE / 2
+        for lvl, ang in zip(lv.get("in", []), lv.get("in_angles", [])):
+            if ang is None or lvl <= 0.02:
+                continue
+            x, y = self._xy(ang, R - 22)
+            r = 4 + 9 * lvl
+            self.create_oval(x - r, y - r, x + r, y + r, outline="", tags="meter",
+                             fill=self._tint("#868e96", 0.25 + 0.5 * lvl))
+        vx = vy = total = 0.0
+        for k, entry in enumerate(lv["spk"]):
+            if not entry:
+                continue
+            color = SPEAKER_COLORS[k % len(SPEAKER_COLORS)]
+            for a, d, lin in zip(entry["angles"], entry["disp"], entry["lin"]):
+                if d > 0.02:
+                    x, y = self._xy(a, R)
+                    r = self.DOT + 3 + 15 * d
+                    self.create_oval(x - r, y - r, x + r, y + r, outline="", tags="meter",
+                                     fill=self._tint(color, 0.15 + 0.45 * d))
+                p = lin * lin
+                vx += p * np.sin(np.radians(a))
+                vy += p * np.cos(np.radians(a))
+                total += p
+        if total > 1e-7:
+            mag = min(1.0, np.hypot(vx, vy) / total)
+            ang = np.degrees(np.arctan2(vx, vy))
+            x, y = self._xy(ang, R * 0.8 * mag)
+            self.create_line(c, c, x, y, fill="#adb5bd", width=2, tags="meter")
+            self.create_oval(x - 6, y - 6, x + 6, y + 6, fill="#212529", outline="", tags="meter")
+        self.tag_lower("meter")
+
     def _hit(self, x, y):
         best, best_d = None, self.DOT + 6
         for k in range(len(self.app.spk)):
@@ -1249,7 +1328,8 @@ class App:
         left.grid(row=1, column=0, sticky="n", **pad)
         self.map = SpeakerMap(left, self)
         self.map.pack()
-        ttk.Label(left, text="Drag speakers to where they are in the room.\nShift = fine steps.",
+        ttk.Label(left, text="Drag speakers to where they are in the room. Shift = fine steps.\n"
+                             "While playing: glow = what each speaker plays, dot = where the sound is.",
                   foreground="#666", justify="center").pack(pady=(4, 0))
         btns = ttk.Frame(left)
         btns.pack(pady=4)
@@ -1281,6 +1361,7 @@ class App:
         self._build_rows()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._tick()
+        self._levels_tick()
         if self.cfg.get("remote_enabled", True):
             self.start_remote()
 
@@ -1790,6 +1871,19 @@ class App:
             self.vol_text = "  - muted" if muted else f"  - volume {pct}%"
         self.root.after(100, self._poll_volume, gen)
 
+    def _levels_tick(self):
+        """~15 times a second: update the live meters on the room map."""
+        try:
+            if self.engine:
+                self.map.draw_levels(self.engine.levels())
+                self._meters_on = True
+            elif getattr(self, "_meters_on", False):
+                self.map.delete("meter")
+                self._meters_on = False
+        except Exception:
+            log.exception("levels")
+        self.root.after(66, self._levels_tick)
+
     def start_remote(self):
         key = self.cfg.get("remote_key") or secrets.token_hex(3)
         self.remote = RemoteServer(int(self.cfg.get("remote_port", REMOTE_PORT)), key)
@@ -1800,8 +1894,14 @@ class App:
             self.remote_error = f"Phone remote couldn't start on port {self.remote.port}: {e}"
             self.remote = None
             return
+        self.remote.levels_fn = self._levels_snapshot
         self._save_config()
         self._remote_loop()
+
+    def _levels_snapshot(self):
+        """Called from the web server's thread: only reads the engine, never touches tk."""
+        eng = self.engine
+        return eng.levels() if eng else {"spk": []}
 
     def _remote_loop(self):
         if not self.remote:

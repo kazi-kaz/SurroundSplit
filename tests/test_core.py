@@ -327,3 +327,35 @@ def test_ambience_never_reaches_front_speakers_and_old_layout_unchanged():
 def test_mono_rear_mode_reaches_all_surround_speakers():
     m = ss.upmix_matrix(2, SIDE_LAYOUT, "mono")
     assert (m[0, 2:] > 0.3).all() and np.allclose(m[0, 2:], m[1, 2:])
+
+
+# ---------------------------------------------------------------- live visualiser levels
+def test_levels_show_where_the_sound_goes():
+    import json
+    eng = FakeEngine([{"angles": [-30]}, {"angles": [30]}, {"angles": [-90]}, {"angles": [180]}])
+    eng.channels = [ss.SpeakerChannel(48000, 48000, 1) for _ in range(4)]
+    feed(eng, 6, 1000, seconds=0.5)                 # side-left (SL, -90) only
+    for c in eng.channels:
+        c.pull(960)                                 # one block, while the tone is still playing
+    lv = eng.levels()
+    json.dumps(lv)                                  # must be sendable to the phone
+    disp = [e["disp"][0] for e in lv["spk"]]
+    assert disp[2] > 0.8 and max(disp[0], disp[1], disp[3]) < 0.1   # only the left speaker lights
+    assert lv["in"][6] > 0.8 and max(lv["in"][:6]) < 0.05            # and only SL is coming in
+    assert lv["in_angles"][6] == -90 and lv["in_angles"][3] is None  # LFE has no direction
+
+
+def test_levels_endpoint_needs_key():
+    import urllib.error
+    import urllib.request
+    srv = ss.RemoteServer(0, "abc123")
+    srv.levels_fn = lambda: {"spk": [], "in": [0.5]}
+    srv.start()
+    base = f"http://127.0.0.1:{srv.httpd.server_address[1]}"
+    try:
+        with pytest.raises(urllib.error.HTTPError):
+            urllib.request.urlopen(base + "/api/levels")
+        req = urllib.request.Request(base + "/api/levels", headers={"X-Key": "abc123"})
+        assert b'"in": [0.5]' in urllib.request.urlopen(req).read()
+    finally:
+        srv.stop()
